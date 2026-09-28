@@ -334,13 +334,21 @@ def _cleanup_conn_unified(
     mut conns: Dict[Int, Int],
     mut timers: Dict[Int, UInt64],
     mut reactor: Reactor,
+    mut wheel: TimerWheel,
 ):
     """Unregister, cancel timers, and free whichever per-conn handle
     owns ``fd``. Single-dict variant -- dispatches by the kind tag
     packed into ``conns[fd]``."""
+    # Cancel, not just forget: the timer's payload is the fd number, so a
+    # stale one would close whichever connection reuses that number.
     if fd in timers:
+        var tid = UInt64(0)
         try:
-            _ = timers.pop(fd)
+            tid = timers.pop(fd)
+        except:
+            pass
+        try:
+            _ = wheel.cancel(tid)
         except:
             pass
     try:
@@ -617,7 +625,7 @@ def _advance_timer_wheel_unified(
     wheel.advance(now_ms, fired)
     for i in range(len(fired)):
         var fd_tok = Int(fired[i])
-        _cleanup_conn_unified(fd_tok, conns, timers, reactor)
+        _cleanup_conn_unified(fd_tok, conns, timers, reactor, wheel)
 
 
 def _unified_handle_conn_event[
@@ -677,7 +685,7 @@ def _unified_handle_conn_event[
                 timers,
             )
         if done3:
-            _cleanup_conn_unified(fd, conns, timers, reactor)
+            _cleanup_conn_unified(fd, conns, timers, reactor, wheel)
         return
 
     if k == KIND_H2:
@@ -692,7 +700,7 @@ def _unified_handle_conn_event[
             timers,
         )
         if done4:
-            _cleanup_conn_unified(fd, conns, timers, reactor)
+            _cleanup_conn_unified(fd, conns, timers, reactor, wheel)
         return
 
     # Cold path: protocol-undecided (PendingConnHandle). Runs at
@@ -710,7 +718,7 @@ def _unified_handle_conn_event[
         return
     var ok = _migrate_pending(fd, decision, h2_config, conns, ws_hooks.copy())
     if not ok:
-        _cleanup_conn_unified(fd, conns, timers, reactor)
+        _cleanup_conn_unified(fd, conns, timers, reactor, wheel)
         return
     # After migration, drive the chosen handle once to consume
     # any prefetched bytes (e.g. the bytes that arrived after
@@ -731,7 +739,7 @@ def _unified_handle_conn_event[
             timers,
         )
         if done:
-            _cleanup_conn_unified(fd, conns, timers, reactor)
+            _cleanup_conn_unified(fd, conns, timers, reactor, wheel)
     elif k2 == KIND_H1:
         var done2 = _drive_h1(
             fd,
@@ -746,7 +754,7 @@ def _unified_handle_conn_event[
             ws_hooks.copy(),
         )
         if done2:
-            _cleanup_conn_unified(fd, conns, timers, reactor)
+            _cleanup_conn_unified(fd, conns, timers, reactor, wheel)
 
 
 @always_inline
@@ -754,6 +762,7 @@ def _drain_remaining_conns_unified(
     mut conns: Dict[Int, Int],
     mut timers: Dict[Int, UInt64],
     mut reactor: Reactor,
+    mut wheel: TimerWheel,
 ) raises:
     """Close every connection still in ``conns``.
 
@@ -765,7 +774,7 @@ def _drain_remaining_conns_unified(
     for kv in conns.items():
         leftover.append(kv.key)
     for i in range(len(leftover)):
-        _cleanup_conn_unified(leftover[i], conns, timers, reactor)
+        _cleanup_conn_unified(leftover[i], conns, timers, reactor, wheel)
 
 
 # ── Unified reactor loop -- single listener (single-worker) ────────────────
@@ -850,7 +859,7 @@ def _run_unified_loop_for_fd[
             )
 
     store_worker_stat(stats_addr, WORKER_STAT_STATUS, exit_status)
-    _drain_remaining_conns_unified(conns, timers, reactor)
+    _drain_remaining_conns_unified(conns, timers, reactor, wheel)
 
 
 def run_unified_reactor_loop[
@@ -1007,7 +1016,7 @@ def run_unified_reactor_loop_multi[
 
     # Graceful shutdown: close all live conns. Listener fds are
     # closed by ``HttpServer.__del__`` -- the loop only borrows.
-    _drain_remaining_conns_unified(conns, timers, reactor)
+    _drain_remaining_conns_unified(conns, timers, reactor, wheel)
 
 
 # ── Unified reactor loop -- shared listener (multi-worker) ──────────────────
